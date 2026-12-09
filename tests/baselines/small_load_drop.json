@@ -1,0 +1,43 @@
+{
+ "metrics": {
+  "feed_in_wh": 22.77,
+  "import_wh": 0.44,
+  "seconds_below_150W": 84.0,
+  "limit_writes": 5,
+  "power_status_writes": 1
+ },
+ "writes": [
+  [
+   10.0,
+   0,
+   75
+  ],
+  [
+   13.0,
+   0,
+   1500
+  ],
+  [
+   56.0,
+   0,
+   820
+  ],
+  [
+   79.0,
+   0,
+   675
+  ],
+  [
+   202.0,
+   0,
+   525
+  ]
+ ],
+ "power_status": [
+  [
+   0.0,
+   0,
+   true
+  ]
+ ]
+}

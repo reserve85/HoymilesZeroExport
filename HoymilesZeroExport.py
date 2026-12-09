@@ -15,7 +15,7 @@
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 __author__ = "Tobias Kraft"
-__version__ = "1.105"
+__version__ = "1.107"
 
 import time
 from requests.sessions import Session
@@ -32,6 +32,7 @@ from pathlib import Path
 import sys
 from packaging import version
 import argparse 
+import atexit
 import subprocess
 from config_provider import ConfigFileConfigProvider, MqttHandler, ConfigProviderChain
 import json
@@ -102,6 +103,51 @@ def CastToInt(pValueToCast):
         logger.error("Exception at CastToInt")
         raise
 
+def DistributeByWeight(pTotal, pCapacities, pWeights):
+    # split pTotal over the keys of pCapacities proportional to pWeights. No key gets more than its capacity,
+    # what one key cannot take goes to the others.
+    result = {key: 0.0 for key in pCapacities}
+    remaining = min(pTotal, sum(pCapacities.values()))
+    openKeys = [key for key in pCapacities if pCapacities[key] > 0]
+    while remaining > 0 and openKeys:
+        weightSum = sum(pWeights[key] for key in openKeys)
+        if weightSum <= 0:
+            shares = {key: remaining / len(openKeys) for key in openKeys}
+        else:
+            shares = {key: remaining * pWeights[key] / weightSum for key in openKeys}
+        full = [key for key in openKeys if shares[key] >= pCapacities[key]]
+        if not full:
+            for key in openKeys:
+                result[key] = shares[key]
+            break
+        for key in full:
+            result[key] = pCapacities[key]
+            remaining -= pCapacities[key]
+            openKeys.remove(key)
+    return result
+
+def GetLimitsByActualPower(pNonBatteryInvertersLimit):
+    # DISTRIBUTE_LIMIT_BY_ACTUAL_POWER: split the limit over the non-battery inverters by what each one produces
+    # right now instead of by its rated power. Returns {inverter: limit}, or None if the actual power is not readable.
+    try:
+        capacities = {}
+        weights = {}
+        for i in range(INVERTER_COUNT):
+            if not AVAILABLE[i] or HOY_BATTERY_MODE[i]:
+                continue
+            capacities[i] = HOY_MAX_WATT[i] - GetMinWatt(i)
+            # an inverter that produces (almost) nothing keeps a small share, otherwise its limit could never rise again
+            weights[i] = max(DTU.GetACPower(i) - GetMinWatt(i), capacities[i] * 0.1)
+        shares = DistributeByWeight(pNonBatteryInvertersLimit, capacities, weights)
+        return {i: CastToInt(shares[i]) + GetMinWatt(i) for i in shares}
+    except Exception as e:
+        logger.error("Exception at GetLimitsByActualPower, distributing the limit by rated power instead")
+        if hasattr(e, 'message'):
+            logger.error(e.message)
+        else:
+            logger.error(e)
+        return None
+
 def SetLimit(pLimit):
     try:
         if not hasattr(SetLimit, "LastLimit"):
@@ -136,14 +182,21 @@ def SetLimit(pLimit):
         else:
             nonBatteryInvertersLimit = RemainingLimit
 
+        limitsByActualPower = None
+        if DISTRIBUTE_LIMIT_BY_ACTUAL_POWER:
+            limitsByActualPower = GetLimitsByActualPower(nonBatteryInvertersLimit)
+
         for i in range(INVERTER_COUNT):
             if not AVAILABLE[i] or HOY_BATTERY_MODE[i]:
                 continue
 
-            # Calculate proportional limit for non-battery inverters
-            NewLimit = CastToInt(nonBatteryInvertersLimit * (HOY_MAX_WATT[i] - GetMinWatt(i)) / (GetMaxWattFromAllNonBatteryInverters() - GetMinWattFromAllNonBatteryInverters()))
+            if limitsByActualPower is not None:
+                NewLimit = limitsByActualPower[i]
+            else:
+                # Calculate proportional limit for non-battery inverters
+                NewLimit = CastToInt(nonBatteryInvertersLimit * (HOY_MAX_WATT[i] - GetMinWatt(i)) / (GetMaxWattFromAllNonBatteryInverters() - GetMinWattFromAllNonBatteryInverters()))
 
-            NewLimit += GetMinWatt(i)
+                NewLimit += GetMinWatt(i)
 
             # Apply the calculated limit to the inverter
             NewLimit = ApplyLimitsToSetpointInverter(i, NewLimit)
@@ -215,26 +268,14 @@ def SetLimit(pLimit):
         raise
 
 def ResetInverterData(pInverterId):
-    attributes_to_delete = [
-        "LastLimit",
-        "LastLimitAck",
-    ]
-    array_attributes_to_delete = [
-        {"LastPowerStatus": False},
-        {"SamePowerStatusCnt": 0},
-    ]
-    target_objects = [
-        SetLimit,
-        GetHoymilesPanelMinVoltage,
-    ]
-    for target_object in target_objects:
-        for attribute in attributes_to_delete:
-            if hasattr(target_object, attribute):
-                delattr(target_object, attribute)
-        for array_attribute in array_attributes_to_delete:
-            for key, value in array_attribute.items():
-                if hasattr(target_object, key):
-                    target_object[key][pInverterId] = value
+    for attribute in ("LastLimit", "LastLimitAck"):
+        if hasattr(SetLimit, attribute):
+            delattr(SetLimit, attribute)
+    # forget the power status retry counter: the inverter may have restarted or been switched in the meantime
+    if hasattr(SetHoymilesPowerStatus, "LastPowerStatus"):
+        SetHoymilesPowerStatus.LastPowerStatus[pInverterId] = False
+    if hasattr(SetHoymilesPowerStatus, "SamePowerStatusCnt"):
+        SetHoymilesPowerStatus.SamePowerStatusCnt[pInverterId] = 0
 
     LASTLIMITACKNOWLEDGED[pInverterId] = False
     HOY_PANEL_MIN_VOLTAGE_HISTORY_LIST[pInverterId] = []
@@ -242,13 +283,42 @@ def ResetInverterData(pInverterId):
     HOY_BATTERY_GOOD_VOLTAGE[pInverterId] = True
     TEMPERATURE[pInverterId] = str('--- degC')
 
+def ApplyInverterEnabled(pInverterId):
+    # ENABLED can be changed at runtime (MQTT: set/inverter/<n>/enabled). Switch the inverter off / on when it changes.
+    enabled = CONFIG_PROVIDER.get_inverter_enabled(pInverterId)
+    if enabled is None or enabled == ENABLED[pInverterId]:
+        return
+    if enabled:
+        logger.info('Inverter %s (%s) enabled: turn on', pInverterId, NAME[pInverterId])
+    else:
+        logger.info('Inverter %s (%s) disabled: turn off', pInverterId, NAME[pInverterId])
+    DTU.SetPowerStatus(pInverterId, enabled)
+    ENABLED[pInverterId] = enabled
+    SWITCHED_OFF[pInverterId] = not enabled
+    PublishInverterState(pInverterId, "enabled", enabled)
+    time.sleep(SET_POWER_STATUS_DELAY_IN_SECONDS)
+
+def KeepDisabledInverterOff(pInverterId):
+    # a Hoymiles inverter forgets "power off" when it restarts (e.g. the next morning) and would then feed in
+    # unregulated. So an inverter that was switched off via ENABLED is switched off again as soon as it produces.
+    if ENABLED[pInverterId] or not SWITCHED_OFF[pInverterId]:
+        return
+    if not DTU.GetAvailable(pInverterId):
+        return
+    if DTU.GetACPower(pInverterId) <= 0:
+        return
+    logger.info('Inverter %s (%s) is disabled but produces power: turn off again', pInverterId, NAME[pInverterId])
+    DTU.SetPowerStatus(pInverterId, False)
+
 def GetHoymilesAvailable():
     try:
         GetHoymilesAvailable = False
         for i in range(INVERTER_COUNT):
+            WasAvail = AVAILABLE[i]
             try:
-                WasAvail = AVAILABLE[i]
+                ApplyInverterEnabled(i)
                 AVAILABLE[i] = ENABLED[i] and DTU.GetAvailable(i)
+                KeepDisabledInverterOff(i)
                 if AVAILABLE[i]:
                     GetHoymilesAvailable = True
                     if not WasAvail:
@@ -261,6 +331,9 @@ def GetHoymilesAvailable():
                     logger.error(e.message)
                 else:
                     logger.error(e)
+            if WasAvail and not AVAILABLE[i] and hasattr(SetLimit, "LastLimit"):
+                # an inverter dropped out: the limit has to be split again over the remaining ones, even if the total is unchanged
+                SetLimit.LastLimit = -1
         return GetHoymilesAvailable
     except:
         logger.error('Exception at GetHoymilesAvailable')
@@ -288,7 +361,13 @@ def GetHoymilesPanelMinVoltage(pInverterId):
         if not AVAILABLE[pInverterId]:
             return 0
         
-        HOY_PANEL_MIN_VOLTAGE_HISTORY_LIST[pInverterId].append(DTU.GetPanelMinVoltage(pInverterId))
+        # an external battery voltage (MQTT: set/inverter/<n>/battery_voltage) replaces the panel voltage of the inverter
+        externalVoltage = CONFIG_PROVIDER.get_battery_voltage(pInverterId)
+        if externalVoltage is not None:
+            logger.info('External battery voltage, inverter "%s": %s Volt', NAME[pInverterId], externalVoltage)
+            HOY_PANEL_MIN_VOLTAGE_HISTORY_LIST[pInverterId].append(externalVoltage)
+        else:
+            HOY_PANEL_MIN_VOLTAGE_HISTORY_LIST[pInverterId].append(DTU.GetPanelMinVoltage(pInverterId))
         
         # calculate mean over last x values
         if len(HOY_PANEL_MIN_VOLTAGE_HISTORY_LIST[pInverterId]) > HOY_BATTERY_AVERAGE_CNT[pInverterId]:
@@ -412,6 +491,7 @@ def GetHoymilesActualPower():
             logger.error("try reading actual power from DTU:")
             Watts = DTU.GetPowermeterWatts()
             logger.info(f"intermediate meter {DTU.__class__.__name__}: {Watts} Watt")
+            return Watts
     except:
         logger.error("Exception at GetHoymilesActualPower")
         if SET_INVERTER_TO_MIN_ON_POWERMETER_ERROR:
@@ -554,6 +634,7 @@ def PublishConfigState():
         MQTT.publish_inverter_state(i, "normal_watt", CONFIG_PROVIDER.get_normal_wattage(i))
         MQTT.publish_inverter_state(i, "reduce_watt", CONFIG_PROVIDER.get_reduce_wattage(i))
         MQTT.publish_inverter_state(i, "battery_priority", CONFIG_PROVIDER.get_battery_priority(i))
+        MQTT.publish_inverter_state(i, "enabled", ENABLED[i])
 
 def PublishGlobalState(state_name, state_value):
     if MQTT is None:
@@ -1518,7 +1599,9 @@ SET_POWERSTATUS_CNT = config.getint('COMMON', 'SET_POWERSTATUS_CNT')
 SLOW_APPROX_FACTOR_IN_PERCENT = config.getint('COMMON', 'SLOW_APPROX_FACTOR_IN_PERCENT')
 LOG_TEMPERATURE = config.getboolean('COMMON', 'LOG_TEMPERATURE')
 SET_INVERTER_TO_MIN_ON_POWERMETER_ERROR = config.getboolean('COMMON', 'SET_INVERTER_TO_MIN_ON_POWERMETER_ERROR', fallback=False)
+DISTRIBUTE_LIMIT_BY_ACTUAL_POWER = config.getboolean('COMMON', 'DISTRIBUTE_LIMIT_BY_ACTUAL_POWER', fallback=False)
 powermeter_target_point = config.getint('CONTROL', 'POWERMETER_TARGET_POINT')
+POWERMETER_PEAK_DELAY_IN_SECONDS = config.getint('CONTROL', 'POWERMETER_PEAK_DELAY_IN_SECONDS', fallback=0)
 SERIAL_NUMBER = []
 ENABLED = []
 NAME = []
@@ -1529,6 +1612,7 @@ CURRENT_LIMIT = []
 AVAILABLE = []
 LASTLIMITACKNOWLEDGED = []
 HOY_BATTERY_GOOD_VOLTAGE = []
+SWITCHED_OFF = [] # inverters the script switched off because ENABLED changed to false at runtime
 HOY_COMPENSATE_WATT_FACTOR = []
 HOY_BATTERY_MODE = []
 HOY_BATTERY_THRESHOLD_OFF_LIMIT_IN_V = []
@@ -1555,6 +1639,7 @@ for i in range(INVERTER_COUNT):
     AVAILABLE.append(bool(False))
     LASTLIMITACKNOWLEDGED.append(bool(False))
     HOY_BATTERY_GOOD_VOLTAGE.append(bool(True))
+    SWITCHED_OFF.append(bool(False))
     HOY_BATTERY_MODE.append(config.getboolean('INVERTER_' + str(i + 1), 'HOY_BATTERY_MODE'))
     HOY_BATTERY_THRESHOLD_OFF_LIMIT_IN_V.append(config.getfloat('INVERTER_' + str(i + 1), 'HOY_BATTERY_THRESHOLD_OFF_LIMIT_IN_V'))
     HOY_BATTERY_THRESHOLD_REDUCE_LIMIT_IN_V.append(config.getfloat('INVERTER_' + str(i + 1), 'HOY_BATTERY_THRESHOLD_REDUCE_LIMIT_IN_V'))
@@ -1565,7 +1650,7 @@ for i in range(INVERTER_COUNT):
     HOY_PANEL_VOLTAGE_LIST.append([])
     HOY_PANEL_MIN_VOLTAGE_HISTORY_LIST.append([])
     HOY_BATTERY_AVERAGE_CNT.append(config.getint('INVERTER_' + str(i + 1), 'HOY_BATTERY_AVERAGE_CNT', fallback=1))
-SLOW_APPROX_LIMIT = CastToInt(GetMaxWattFromAllInverters() * config.getint('COMMON', 'SLOW_APPROX_LIMIT_IN_PERCENT') / 100)
+SLOW_APPROX_LIMIT_IN_PERCENT = config.getint('COMMON', 'SLOW_APPROX_LIMIT_IN_PERCENT')
 
 CONFIG_PROVIDER = ConfigFileConfigProvider(config)
 MQTT = None
@@ -1575,10 +1660,16 @@ if config.has_section("MQTT_CONFIG"):
     client_id = config.get("MQTT_CONFIG", "MQTT_CLIENT_ID", fallback="HoymilesZeroExport")
     username = config.get("MQTT_CONFIG", "MQTT_USERNAME", fallback=None)
     password = config.get("MQTT_CONFIG", "MQTT_PASSWORD", fallback=None)
-    topic_prefix = config.get("MQTT_CONFIG", "MQTT_SET_TOPIC", fallback="zeropower")
+    # MQTT_TOPIC_PREFIX is the documented name, MQTT_SET_TOPIC was read by older versions
+    topic_prefix = config.get("MQTT_CONFIG", "MQTT_TOPIC_PREFIX", fallback=config.get("MQTT_CONFIG", "MQTT_SET_TOPIC", fallback="zeropower"))
+    discovery_prefix = None
+    if config.getboolean("MQTT_CONFIG", "MQTT_HOMEASSISTANT_DISCOVERY", fallback=False):
+        discovery_prefix = config.get("MQTT_CONFIG", "MQTT_HOMEASSISTANT_DISCOVERY_PREFIX", fallback="homeassistant")
     log_level_config_value = config.get("MQTT_CONFIG", "MQTT_LOG_LEVEL", fallback=None)
     mqtt_log_level = logging.getLevelName(log_level_config_value) if log_level_config_value else None
-    MQTT = MqttHandler(broker, port, client_id, username, password, topic_prefix, mqtt_log_level)
+    MQTT = MqttHandler(broker, port, client_id, username, password, topic_prefix, mqtt_log_level,
+                       discovery_prefix=discovery_prefix, inverter_count=INVERTER_COUNT, sw_version=__version__)
+    MQTT.battery_voltage_max_age_seconds = config.getint("MQTT_CONFIG", "MQTT_BATTERY_VOLTAGE_MAX_AGE_SECONDS", fallback=300)
 
     if mqtt_log_level is not None:
         class MqttLogHandler(logging.Handler):
@@ -1588,123 +1679,148 @@ if config.has_section("MQTT_CONFIG"):
         logger.addHandler(MqttLogHandler())
 
     CONFIG_PROVIDER = ConfigProviderChain([MQTT, CONFIG_PROVIDER])
+    # on a normal exit the broker does not send the last will, so "offline" is published explicitly
+    atexit.register(MQTT.stop)
 
-try:
-    logger.info("---Init---")
-    newLimitSetpoint = 0
-    DTU.CheckMinVersion()
-    if GetHoymilesAvailable():
-        for i in range(INVERTER_COUNT):
-            SetHoymilesPowerStatus(i, True)
-        newLimitSetpoint = GetMinWattFromAllInverters()
-        SetLimit(newLimitSetpoint)
-        GetHoymilesActualPower()
-        GetCheckBattery()
-    GetPowermeterWatts()
-except Exception as e:
-    if hasattr(e, 'message'):
-        logger.error(e.message)
-    else:
-        logger.error(e)
-    time.sleep(LOOP_INTERVAL_IN_SECONDS)
-logger.info("---Start Zero Export---")
-
-while True:
-    CONFIG_PROVIDER.update()
-    PublishConfigState()
-    on_grid_usage_jump_to_limit_percent = CONFIG_PROVIDER.on_grid_usage_jump_to_limit_percent()
-    on_grid_feed_fast_limit_decrease = CONFIG_PROVIDER.on_grid_feed_fast_limit_decrease()    
-    powermeter_target_point = CONFIG_PROVIDER.get_powermeter_target_point()
-    powermeter_max_point = CONFIG_PROVIDER.get_powermeter_max_point()
-    powermeter_min_point = CONFIG_PROVIDER.get_powermeter_min_point()
-    powermeter_tolerance = CONFIG_PROVIDER.get_powermeter_tolerance()
-    if powermeter_max_point < (powermeter_target_point + powermeter_tolerance):
-        powermeter_max_point = powermeter_target_point + powermeter_tolerance + 50
-        logger.info(
-            'Warning: POWERMETER_MAX_POINT < POWERMETER_TARGET_POINT + POWERMETER_TOLERANCE. Setting POWERMETER_MAX_POINT to ' + str(
-                powermeter_max_point))
-
+def main():
     try:
-        PreviousLimitSetpoint = newLimitSetpoint
-        if GetHoymilesAvailable() and GetCheckBattery():
-            if LOG_TEMPERATURE:
-                GetHoymilesTemperature()
-            for x in range(CastToInt(LOOP_INTERVAL_IN_SECONDS / POLL_INTERVAL_IN_SECONDS)):
-                powermeterWatts = GetPowermeterWatts()
-                if powermeterWatts > powermeter_max_point:
-                    if on_grid_usage_jump_to_limit_percent > 0:
-                        newLimitSetpoint = CastToInt(GetMaxInverterWattFromAllInverters() * on_grid_usage_jump_to_limit_percent / 100)
-                        if (newLimitSetpoint <= PreviousLimitSetpoint) and (on_grid_usage_jump_to_limit_percent != 100):
-                            newLimitSetpoint = PreviousLimitSetpoint + powermeterWatts - powermeter_target_point
-                    else:
-                        newLimitSetpoint = PreviousLimitSetpoint + powermeterWatts - powermeter_target_point
-                    newLimitSetpoint = ApplyLimitsToSetpoint(newLimitSetpoint)
-                    SetLimit(newLimitSetpoint)
-                    RemainingDelay = CastToInt((LOOP_INTERVAL_IN_SECONDS / POLL_INTERVAL_IN_SECONDS - x) * POLL_INTERVAL_IN_SECONDS)
-                    if RemainingDelay > 0:
-                        time.sleep(RemainingDelay)
-                        break
-                elif (powermeterWatts < powermeter_min_point) and on_grid_feed_fast_limit_decrease:
-                    newLimitSetpoint = PreviousLimitSetpoint + powermeterWatts - powermeter_target_point
-                    newLimitSetpoint = ApplyLimitsToSetpoint(newLimitSetpoint)
-                    SetLimit(newLimitSetpoint)
-                    RemainingDelay = CastToInt((LOOP_INTERVAL_IN_SECONDS / POLL_INTERVAL_IN_SECONDS - x) * POLL_INTERVAL_IN_SECONDS)
-                    if RemainingDelay > 0:
-                        time.sleep(RemainingDelay)
-                        break
-                else:
-                    time.sleep(POLL_INTERVAL_IN_SECONDS)
-
-            if MAX_DIFFERENCE_BETWEEN_LIMIT_AND_OUTPUTPOWER != 100:
-                CutLimit = CutLimitToProduction(newLimitSetpoint)
-                if CutLimit != newLimitSetpoint:
-                    newLimitSetpoint = CutLimit
-                    PreviousLimitSetpoint = newLimitSetpoint
-
-            if powermeterWatts > powermeter_max_point:
-                continue
-
-            # producing too much power: reduce limit
-            if powermeterWatts < (powermeter_target_point - powermeter_tolerance):
-                if PreviousLimitSetpoint >= GetMaxWattFromAllInverters():
-                    hoymilesActualPower = GetHoymilesActualPower()
-                    newLimitSetpoint = hoymilesActualPower + powermeterWatts - powermeter_target_point
-                    LimitDifference = abs(hoymilesActualPower - newLimitSetpoint)
-                    if LimitDifference > SLOW_APPROX_LIMIT:
-                        newLimitSetpoint = newLimitSetpoint + (LimitDifference * SLOW_APPROX_FACTOR_IN_PERCENT / 100)
-                    if newLimitSetpoint > hoymilesActualPower:
-                        newLimitSetpoint = hoymilesActualPower
-                    logger.info("overproducing: reduce limit based on actual power")
-                else:
-                    newLimitSetpoint = PreviousLimitSetpoint + powermeterWatts - powermeter_target_point
-                    # check if it is necessary to approximate to the setpoint with some more passes. this reduce overshoot
-                    LimitDifference = abs(PreviousLimitSetpoint - newLimitSetpoint)
-                    if LimitDifference > SLOW_APPROX_LIMIT:
-                        logger.info("overproducing: reduce limit based on previous limit setpoint by approximation")
-                        newLimitSetpoint = newLimitSetpoint + (LimitDifference * SLOW_APPROX_FACTOR_IN_PERCENT / 100)
-                    else:
-                        logger.info("overproducing: reduce limit based on previous limit setpoint")
-
-            # producing too little power: increase limit
-            elif powermeterWatts > (powermeter_target_point + powermeter_tolerance):
-                if PreviousLimitSetpoint < GetMaxWattFromAllInverters():
-                    newLimitSetpoint = PreviousLimitSetpoint + powermeterWatts - powermeter_target_point
-                    logger.info("Not enough energy producing: increasing limit")
-                else:
-                    logger.info("Not enough energy producing: limit already at maximum")
-
-            # check for upper and lower limits
-            newLimitSetpoint = ApplyLimitsToSetpoint(newLimitSetpoint)
-            # set new limit to inverter
+        logger.info("---Init---")
+        newLimitSetpoint = 0
+        DTU.CheckMinVersion()
+        if GetHoymilesAvailable():
+            for i in range(INVERTER_COUNT):
+                SetHoymilesPowerStatus(i, True)
+            newLimitSetpoint = GetMinWattFromAllInverters()
             SetLimit(newLimitSetpoint)
-        else:
-            if hasattr(SetLimit, "LastLimit"):
-                SetLimit.LastLimit = -1
-            time.sleep(LOOP_INTERVAL_IN_SECONDS)
-
+            GetHoymilesActualPower()
+            GetCheckBattery()
+        GetPowermeterWatts()
     except Exception as e:
         if hasattr(e, 'message'):
             logger.error(e.message)
         else:
             logger.error(e)
         time.sleep(LOOP_INTERVAL_IN_SECONDS)
+    logger.info("---Start Zero Export---")
+    peakStartTime = None
+
+    while True:
+        try:
+            CONFIG_PROVIDER.update()
+            PublishConfigState()
+            on_grid_usage_jump_to_limit_percent = CONFIG_PROVIDER.on_grid_usage_jump_to_limit_percent()
+            on_grid_feed_fast_limit_decrease = CONFIG_PROVIDER.on_grid_feed_fast_limit_decrease()    
+            powermeter_target_point = CONFIG_PROVIDER.get_powermeter_target_point()
+            powermeter_max_point = CONFIG_PROVIDER.get_powermeter_max_point()
+            powermeter_min_point = CONFIG_PROVIDER.get_powermeter_min_point()
+            powermeter_tolerance = CONFIG_PROVIDER.get_powermeter_tolerance()
+            if powermeter_max_point < (powermeter_target_point + powermeter_tolerance):
+                powermeter_max_point = powermeter_target_point + powermeter_tolerance + 50
+                logger.info(
+                    'Warning: POWERMETER_MAX_POINT < POWERMETER_TARGET_POINT + POWERMETER_TOLERANCE. Setting POWERMETER_MAX_POINT to ' + str(
+                        powermeter_max_point))
+
+            PreviousLimitSetpoint = newLimitSetpoint
+            if GetHoymilesAvailable() and GetCheckBattery():
+                if LOG_TEMPERATURE:
+                    GetHoymilesTemperature()
+                for x in range(CastToInt(LOOP_INTERVAL_IN_SECONDS / POLL_INTERVAL_IN_SECONDS)):
+                    powermeterWatts = GetPowermeterWatts()
+                    # peak delay: ignore short load peaks (e.g. a fridge starting), react only if the load stays
+                    if powermeterWatts <= powermeter_max_point:
+                        peakStartTime = None
+                    elif POWERMETER_PEAK_DELAY_IN_SECONDS > 0:
+                        if peakStartTime is None:
+                            peakStartTime = time.time()
+                        if time.time() - peakStartTime < POWERMETER_PEAK_DELAY_IN_SECONDS:
+                            logger.info("powermeter above POWERMETER_MAX_POINT: waiting, peak delay is %s seconds", POWERMETER_PEAK_DELAY_IN_SECONDS)
+                            time.sleep(POLL_INTERVAL_IN_SECONDS)
+                            continue
+                        peakStartTime = None
+                    if powermeterWatts > powermeter_max_point:
+                        if on_grid_usage_jump_to_limit_percent > 0:
+                            newLimitSetpoint = CastToInt(GetMaxInverterWattFromAllInverters() * on_grid_usage_jump_to_limit_percent / 100)
+                            if (newLimitSetpoint <= PreviousLimitSetpoint) and (on_grid_usage_jump_to_limit_percent != 100):
+                                newLimitSetpoint = PreviousLimitSetpoint + powermeterWatts - powermeter_target_point
+                        else:
+                            newLimitSetpoint = PreviousLimitSetpoint + powermeterWatts - powermeter_target_point
+                        newLimitSetpoint = ApplyLimitsToSetpoint(newLimitSetpoint)
+                        SetLimit(newLimitSetpoint)
+                        RemainingDelay = CastToInt((LOOP_INTERVAL_IN_SECONDS / POLL_INTERVAL_IN_SECONDS - x) * POLL_INTERVAL_IN_SECONDS)
+                        if RemainingDelay > 0:
+                            time.sleep(RemainingDelay)
+                            break
+                    elif (powermeterWatts < powermeter_min_point) and on_grid_feed_fast_limit_decrease:
+                        # the limit can be far above what the inverters produce (sun-limited): cut from the actual output
+                        hoymilesActualPower = GetHoymilesActualPower()
+                        if hoymilesActualPower < PreviousLimitSetpoint:
+                            PreviousLimitSetpoint = hoymilesActualPower
+                        newLimitSetpoint = PreviousLimitSetpoint + powermeterWatts - powermeter_target_point
+                        newLimitSetpoint = ApplyLimitsToSetpoint(newLimitSetpoint)
+                        SetLimit(newLimitSetpoint)
+                        RemainingDelay = CastToInt((LOOP_INTERVAL_IN_SECONDS / POLL_INTERVAL_IN_SECONDS - x) * POLL_INTERVAL_IN_SECONDS)
+                        if RemainingDelay > 0:
+                            time.sleep(RemainingDelay)
+                            break
+                    else:
+                        time.sleep(POLL_INTERVAL_IN_SECONDS)
+
+                if MAX_DIFFERENCE_BETWEEN_LIMIT_AND_OUTPUTPOWER != 100:
+                    CutLimit = CutLimitToProduction(newLimitSetpoint)
+                    if CutLimit != newLimitSetpoint:
+                        newLimitSetpoint = CutLimit
+                        PreviousLimitSetpoint = newLimitSetpoint
+
+                if powermeterWatts > powermeter_max_point:
+                    continue
+
+                # producing too much power: reduce limit
+                if powermeterWatts < (powermeter_target_point - powermeter_tolerance):
+                    if PreviousLimitSetpoint >= GetMaxWattFromAllInverters():
+                        hoymilesActualPower = GetHoymilesActualPower()
+                        newLimitSetpoint = hoymilesActualPower + powermeterWatts - powermeter_target_point
+                        LimitDifference = abs(hoymilesActualPower - newLimitSetpoint)
+                        if LimitDifference > GetMaxWattFromAllInverters() * SLOW_APPROX_LIMIT_IN_PERCENT / 100:
+                            newLimitSetpoint = newLimitSetpoint + (LimitDifference * SLOW_APPROX_FACTOR_IN_PERCENT / 100)
+                        if newLimitSetpoint > hoymilesActualPower:
+                            newLimitSetpoint = hoymilesActualPower
+                        logger.info("overproducing: reduce limit based on actual power")
+                    else:
+                        newLimitSetpoint = PreviousLimitSetpoint + powermeterWatts - powermeter_target_point
+                        # check if it is necessary to approximate to the setpoint with some more passes. this reduce overshoot
+                        LimitDifference = abs(PreviousLimitSetpoint - newLimitSetpoint)
+                        if LimitDifference > GetMaxWattFromAllInverters() * SLOW_APPROX_LIMIT_IN_PERCENT / 100:
+                            logger.info("overproducing: reduce limit based on previous limit setpoint by approximation")
+                            newLimitSetpoint = newLimitSetpoint + (LimitDifference * SLOW_APPROX_FACTOR_IN_PERCENT / 100)
+                        else:
+                            logger.info("overproducing: reduce limit based on previous limit setpoint")
+
+                # producing too little power: increase limit
+                elif powermeterWatts > (powermeter_target_point + powermeter_tolerance):
+                    if PreviousLimitSetpoint < GetMaxWattFromAllInverters():
+                        newLimitSetpoint = PreviousLimitSetpoint + powermeterWatts - powermeter_target_point
+                        logger.info("Not enough energy producing: increasing limit")
+                    else:
+                        logger.info("Not enough energy producing: limit already at maximum")
+
+                # check for upper and lower limits
+                newLimitSetpoint = ApplyLimitsToSetpoint(newLimitSetpoint)
+                # set new limit to inverter
+                SetLimit(newLimitSetpoint)
+            else:
+                if hasattr(SetLimit, "LastLimit"):
+                    SetLimit.LastLimit = -1
+                peakStartTime = None
+                time.sleep(LOOP_INTERVAL_IN_SECONDS)
+
+        except Exception as e:
+            if hasattr(e, 'message'):
+                logger.error(e.message)
+            else:
+                logger.error(e)
+            # a peak that started before the error must not count as "already waited" afterwards
+            peakStartTime = None
+            time.sleep(LOOP_INTERVAL_IN_SECONDS)
+
+if __name__ == "__main__":
+    main()

@@ -1,5 +1,33 @@
 # Changelog
 
+## V 1.107
+### script
+* MQTT: enable / disable an inverter at runtime with `set/inverter/<n>/enabled`. A disabled inverter is switched off and removed from the regulation (https://github.com/reserve85/HoymilesZeroExport/issues/224)
+* new setting POWERMETER_PEAK_DELAY_IN_SECONDS: ignore short load peaks (e.g. a fridge starting), the limit is only increased if the powermeter stays above POWERMETER_MAX_POINT for this time. Default 0 = disabled (https://github.com/reserve85/HoymilesZeroExport/issues/225)
+* MQTT, battery mode: battery voltage from an external source with `set/inverter/<n>/battery_voltage`. Values older than MQTT_BATTERY_VOLTAGE_MAX_AGE_SECONDS are ignored (https://github.com/reserve85/HoymilesZeroExport/issues/262)
+* new setting DISTRIBUTE_LIMIT_BY_ACTUAL_POWER: split the limit over the inverters by their current output instead of their rated power, for inverters with different orientation. Default false (https://github.com/reserve85/HoymilesZeroExport/issues/207)
+* MQTT: Home Assistant discovery with MQTT_HOMEASSISTANT_DISCOVERY = true (https://github.com/reserve85/HoymilesZeroExport/issues/250)
+* fix MQTT: boolean payloads are parsed properly, `false` was read as true (on_grid_feed_fast_limit_decrease)
+* fix MQTT: MQTT_TOPIC_PREFIX from the config file is now used. Before, only the undocumented MQTT_SET_TOPIC was read; it still works
+* fix battery mode: an inverter that returns (restart, or disabled / enabled via MQTT) while the battery is below HOY_BATTERY_THRESHOLD_OFF_LIMIT_IN_V is switched off again. Before, the retry counter of SET_POWERSTATUS_CNT was never reset and the inverter stayed on
+* fix: when an inverter drops out or is disabled, the limit is split again over the remaining inverters, even if the total limit did not change
+* fix MQTT: unknown keys are rejected instead of being stored and published as empty values
+* fix MQTT: an inverter that was disabled with `set/inverter/<n>/enabled` is switched off again when it restarts (e.g. the next morning) and produces power. Hoymiles inverters forget "power off" on a restart
+* fix POWERMETER_PEAK_DELAY_IN_SECONDS: the delay starts again after an error or after no inverter was reachable
+* fix MQTT: a set / reset message arriving while the states are published could stop the script
+* fix MQTT: the status topic is set to `offline` on a normal exit, so Home Assistant no longer shows the entities as available
+### config
+* added POWERMETER_PEAK_DELAY_IN_SECONDS, DISTRIBUTE_LIMIT_BY_ACTUAL_POWER, MQTT_BATTERY_VOLTAGE_MAX_AGE_SECONDS, MQTT_HOMEASSISTANT_DISCOVERY, MQTT_HOMEASSISTANT_DISCOVERY_PREFIX. All are optional, existing config files keep working
+
+## V 1.106
+### script
+* fix SLOW_APPROX_LIMIT: it was always 0, so the slow approximation was used on every limit reduction. Reductions below SLOW_APPROX_LIMIT_IN_PERCENT are now done in one step. Set SLOW_APPROX_LIMIT_IN_PERCENT = 0 to keep the previous behaviour (https://github.com/reserve85/HoymilesZeroExport/issues/279)
+* ON_GRID_FEED_FAST_LIMIT_DECREASE: cut the limit from the actual inverter output when the limit is far above it (https://github.com/reserve85/HoymilesZeroExport/issues/280)
+* fix GetHoymilesActualPower: return the DTU value when the intermediate meter fails
+* the main loop now runs inside main(), so the script can be imported for testing
+### tests
+* added a replay test harness (simulated DTU, powermeter and clock) with baseline scenarios, run in CI
+
 ## V 1.105
 ### script
 * prepare Shelly Pro 3EM for Firmware V2.x.x (new Endpoints)
