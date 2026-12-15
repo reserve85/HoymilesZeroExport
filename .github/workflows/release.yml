@@ -23,14 +23,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           fetch-depth: 0
 
       - name: Read version
         id: version
         run: |
-          VERSION=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' HoymilesZeroExport.py)
+          # HoymilesZeroExport.py has CRLF line endings: drop the \r
+          VERSION=$(tr -d '\r' < HoymilesZeroExport.py | sed -n 's/^__version__ = "\(.*\)"/\1/p')
           if [ -z "$VERSION" ]; then
             echo "::error::__version__ not found in HoymilesZeroExport.py"
             exit 1
@@ -49,6 +50,7 @@ jobs:
         if: steps.version.outputs.exists == 'false'
         run: |
           awk -v h="## V ${{ steps.version.outputs.version }}" '
+            { sub(/\r$/, "") }
             $0 == h { p = 1; next }
             /^## V / { p = 0 }
             p
