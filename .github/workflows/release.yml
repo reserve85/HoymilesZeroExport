@@ -1,0 +1,80 @@
+name: Release
+
+# Creates a Git tag and a GitHub release when __version__ in
+# HoymilesZeroExport.py changes on main, then starts the CI pipeline
+# for the new tag so the Docker images V<version> and latest are pushed.
+
+on:
+  push:
+    branches:
+      - "main"
+  workflow_dispatch:
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Read version
+        id: version
+        run: |
+          VERSION=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' HoymilesZeroExport.py)
+          if [ -z "$VERSION" ]; then
+            echo "::error::__version__ not found in HoymilesZeroExport.py"
+            exit 1
+          fi
+          TAG="V${VERSION}"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null; then
+            echo "Tag $TAG already exists, nothing to release."
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Extract release notes from CHANGELOG.md
+        if: steps.version.outputs.exists == 'false'
+        run: |
+          awk -v h="## V ${{ steps.version.outputs.version }}" '
+            $0 == h { p = 1; next }
+            /^## V / { p = 0 }
+            p
+          ' CHANGELOG.md > /tmp/release-notes.md
+          if [ ! -s /tmp/release-notes.md ]; then
+            echo "::warning::No CHANGELOG.md section for V ${{ steps.version.outputs.version }}"
+            echo "See CHANGELOG.md" > /tmp/release-notes.md
+          fi
+          cat /tmp/release-notes.md
+
+      - name: Create tag and release
+        if: steps.version.outputs.exists == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${{ steps.version.outputs.tag }}" \
+            --target "$GITHUB_SHA" \
+            --title "${{ steps.version.outputs.tag }}" \
+            --notes-file /tmp/release-notes.md \
+            --latest
+
+      # A tag created with GITHUB_TOKEN does not start other workflows,
+      # so the image build for the tag is started explicitly.
+      - name: Build Docker image for the tag
+        if: steps.version.outputs.exists == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh workflow run ci.yml --ref "${{ steps.version.outputs.tag }}"
