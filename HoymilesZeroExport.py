@@ -15,7 +15,7 @@
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 __author__ = "Tobias Kraft"
-__version__ = "1.107"
+__version__ = "1.108"
 
 import time
 from requests.sessions import Session
@@ -935,6 +935,9 @@ class AhoyDTU(DTU):
         self.ip = ip
         self.password = password
         self.Token = ''
+        # AhoyDTU 0.9 has a new REST API (/api/live and /api/index are gone, /api/inverter/id/<n> is grouped by channel).
+        # None = not known yet, set by CheckMinVersion()
+        self.ApiV09 = None
 
     def GetJson(self, path):
         url = f'http://{self.ip}{path}'
@@ -950,7 +953,34 @@ class AhoyDTU(DTU):
         url = f'http://{self.ip}{path}'
         return session.post(url, json = obj, timeout=10).json()
 
+    def GetAhoyVersion(self):
+        ParsedData = self.GetJson('/api/system')
+        try:
+            return str((ParsedData["version"]))
+        except:
+            return str((ParsedData["generic"]["version"]))
+
+    def IsApiV09(self):
+        if self.ApiV09 is None:
+            self.ApiV09 = version.parse(self.GetAhoyVersion()) >= version.parse('0.9.0')
+        return self.ApiV09
+
+    def GetInverterData(self, pInverterId: int):
+        # AhoyDTU >= 0.9: {"id": 0, "Ac": {"Power": ..}, "Dc1": {"Voltage": ..}, "Status": {"Temperature": .., "ActivePowerControl": .., "PowerState": ..}, ..}
+        return self.GetJson(f'/api/inverter/id/{pInverterId}')
+
+    def GetInverterListEntry(self, pInverterId: int):
+        # AhoyDTU >= 0.9: name and serial number are only in /api/inverter/list
+        ParsedData = self.GetJson('/api/inverter/list')
+        for inverter in ParsedData["inverter"]:
+            if int(inverter["id"]) == pInverterId:
+                return inverter
+        raise Exception(f'Ahoy: Inverter with id {pInverterId} not found in /api/inverter/list')
+
     def GetACPower(self, pInverterId):
+        if self.IsApiV09():
+            ParsedData = self.GetInverterData(pInverterId)
+            return CastToInt(ParsedData["Ac"]["Power"])
         ParsedData = self.GetJson('/api/live')
         ActualPower_index = ParsedData["ch0_fld_names"].index("P_AC")
         ParsedData = self.GetJson(f'/api/inverter/id/{pInverterId}')
@@ -958,56 +988,85 @@ class AhoyDTU(DTU):
 
     def CheckMinVersion(self):
         MinVersion = '0.8.80'
-        ParsedData = self.GetJson('/api/system')
-        try:
-            AhoyVersion = str((ParsedData["version"]))
-        except:
-            AhoyVersion = str((ParsedData["generic"]["version"]))
+        AhoyVersion = self.GetAhoyVersion()
         logger.info('Ahoy: Current Version: %s',AhoyVersion)
         if version.parse(AhoyVersion) < version.parse(MinVersion):
             logger.error('Error: Your AHOY Version is too old! Please update at least to Version %s - you can find the newest dev-releases here: https://github.com/lumapu/ahoy/actions',MinVersion)
             quit()
+        self.ApiV09 = version.parse(AhoyVersion) >= version.parse('0.9.0')
 
     def GetAvailable(self, pInverterId: int):
-        ParsedData = self.GetJson('/api/index')
-        Available = bool(ParsedData["inverter"][pInverterId]["is_avail"])
+        if self.IsApiV09():
+            # PowerState: 0 = Off (no communication), 1 = Starting, 2 = Producing, 3 = WasProducing, 4 = WasOn, 5 = Standby (turned off by command)
+            ParsedData = self.GetInverterData(pInverterId)
+            PowerState = ParsedData.get("Status", {}).get("PowerState")
+            Available = PowerState is not None and CastToInt(PowerState) != 0
+        else:
+            ParsedData = self.GetJson('/api/index')
+            Available = bool(ParsedData["inverter"][pInverterId]["is_avail"])
         logger.info('Ahoy: Inverter "%s" Available: %s',NAME[pInverterId], Available)
         return Available
 
     def GetActualLimitInW(self, pInverterId: int):
         ParsedData = self.GetJson(f'/api/inverter/id/{pInverterId}')
-        LimitInPercent = float(ParsedData['power_limit_read'])
+        if self.IsApiV09():
+            LimitInPercent = float(ParsedData["Status"]["ActivePowerControl"])
+        else:
+            LimitInPercent = float(ParsedData['power_limit_read'])
         LimitInW = HOY_INVERTER_WATT[pInverterId] * LimitInPercent / 100
         return LimitInW
 
     def GetInfo(self, pInverterId: int):
-        ParsedData = self.GetJson('/api/live')
-        temp_index = ParsedData["ch0_fld_names"].index("Temp")
-        
-        ParsedData = self.GetJson(f'/api/inverter/id/{pInverterId}')
-        SERIAL_NUMBER[pInverterId] = str(ParsedData['serial'])
-        NAME[pInverterId] = str(ParsedData['name'])
-        TEMPERATURE[pInverterId] = str(ParsedData["ch"][0][temp_index]) + ' degC'
+        if self.IsApiV09():
+            Inverter = self.GetInverterListEntry(pInverterId)
+            # the serial number is "-" if the Ahoy web interface is protected. It is only used for logging here.
+            SERIAL_NUMBER[pInverterId] = str(Inverter['serial'])
+            NAME[pInverterId] = str(Inverter['name'])
+            ParsedData = self.GetInverterData(pInverterId)
+            TEMPERATURE[pInverterId] = str(ParsedData["Status"]["Temperature"]) + ' degC'
+        else:
+            ParsedData = self.GetJson('/api/live')
+            temp_index = ParsedData["ch0_fld_names"].index("Temp")
+
+            ParsedData = self.GetJson(f'/api/inverter/id/{pInverterId}')
+            SERIAL_NUMBER[pInverterId] = str(ParsedData['serial'])
+            NAME[pInverterId] = str(ParsedData['name'])
+            TEMPERATURE[pInverterId] = str(ParsedData["ch"][0][temp_index]) + ' degC'
         logger.info('Ahoy: Inverter "%s" / serial number "%s" / temperature %s',NAME[pInverterId],SERIAL_NUMBER[pInverterId],TEMPERATURE[pInverterId])
 
     def GetTemperature(self, pInverterId: int):
-        ParsedData = self.GetJson('/api/live')
-        temp_index = ParsedData["ch0_fld_names"].index("Temp")
+        if self.IsApiV09():
+            ParsedData = self.GetInverterData(pInverterId)
+            TEMPERATURE[pInverterId] = str(ParsedData["Status"]["Temperature"]) + ' degC'
+        else:
+            ParsedData = self.GetJson('/api/live')
+            temp_index = ParsedData["ch0_fld_names"].index("Temp")
 
-        ParsedData = self.GetJson(f'/api/inverter/id/{pInverterId}')
-        TEMPERATURE[pInverterId] = str(ParsedData["ch"][0][temp_index]) + ' degC'
+            ParsedData = self.GetJson(f'/api/inverter/id/{pInverterId}')
+            TEMPERATURE[pInverterId] = str(ParsedData["ch"][0][temp_index]) + ' degC'
         logger.info('Ahoy: Inverter "%s" temperature: %s',NAME[pInverterId],TEMPERATURE[pInverterId])
 
-    def GetPanelMinVoltage(self, pInverterId: int):
+    def GetPanelVoltages(self, pInverterId: int):
+        # returns {panel number (1-based): DC voltage}
+        if self.IsApiV09():
+            ParsedData = self.GetInverterData(pInverterId)
+            PanelVoltages = {}
+            panel = 1
+            while f'Dc{panel}' in ParsedData:
+                PanelVoltages[panel] = float(ParsedData[f'Dc{panel}'].get('Voltage', 0))
+                panel += 1
+            return PanelVoltages
         ParsedData = self.GetJson('/api/live')
         PanelVDC_index = ParsedData["fld_names"].index("U_DC")
-
         ParsedData = self.GetJson(f'/api/inverter/id/{pInverterId}')
+        return {i: float(ParsedData['ch'][i][PanelVDC_index]) for i in range(1, len(ParsedData['ch']), 1)}
+
+    def GetPanelMinVoltage(self, pInverterId: int):
         PanelVDC = []
         ExcludedPanels = GetNumberArray(HOY_BATTERY_IGNORE_PANELS[pInverterId])
-        for i in range(1, len(ParsedData['ch']), 1):
+        for i, voltage in self.GetPanelVoltages(pInverterId).items():
             if i not in ExcludedPanels:
-                PanelVDC.append(float(ParsedData['ch'][i][PanelVDC_index]))
+                PanelVDC.append(voltage)
         minVdc = float('inf')
         for i in range(len(PanelVDC)):
             if (minVdc > PanelVDC[i]) and (PanelVDC[i] > 5):
@@ -1033,8 +1092,12 @@ class AhoyDTU(DTU):
             timeout_start = time.time()
             while time.time() < timeout_start + timeout:
                 time.sleep(0.5)
-                ParsedData = self.GetJson(f'/api/inverter/id/{pInverterId}')
-                ack = bool(ParsedData['power_limit_ack'])
+                if self.IsApiV09():
+                    ParsedData = self.GetJson(f'/api/inverter/pwrack/{pInverterId}')
+                    ack = bool(ParsedData['ack'])
+                else:
+                    ParsedData = self.GetJson(f'/api/inverter/id/{pInverterId}')
+                    ack = bool(ParsedData['power_limit_ack'])
                 if ack:
                     break
             if ack:
@@ -1051,9 +1114,13 @@ class AhoyDTU(DTU):
     
     def SetLimit(self, pInverterId: int, pLimit: int):
         logger.info('Ahoy: Inverter "%s": setting new limit from %s Watt to %s Watt',NAME[pInverterId],CastToInt(CURRENT_LIMIT[pInverterId]),CastToInt(pLimit))
-        myobj = {'cmd': 'limit_nonpersistent_absolute', 'val': pLimit, "id": pInverterId, "token": self.Token}
+        LimitToSend = pLimit
+        if self.IsApiV09() and LimitToSend < 1:
+            # AhoyDTU >= 0.9 rejects limits below 1 W with ERR_LIMIT_INVALID
+            LimitToSend = 1
+        myobj = {'cmd': 'limit_nonpersistent_absolute', 'val': LimitToSend, "id": pInverterId, "token": self.Token}
         response = self.GetResponseJson('/api/ctrl', myobj)
-        if response["success"] == False and response["error"] == "ERR_PROTECTED":
+        if response["success"] == False and response.get("error") == "ERR_PROTECTED":
             self.Authenticate()
             self.SetLimit(pInverterId, pLimit)
             return
@@ -1068,7 +1135,7 @@ class AhoyDTU(DTU):
             logger.info('Ahoy: Inverter "%s": Turn off',NAME[pInverterId])
         myobj = {'cmd': 'power', 'val': CastToInt(pActive == True), "id": pInverterId, "token": self.Token}
         response = self.GetResponseJson('/api/ctrl', myobj)
-        if response["success"] == False and response["error"] == "ERR_PROTECTED":
+        if response["success"] == False and response.get("error") == "ERR_PROTECTED":
             self.Authenticate()
             self.SetPowerStatus(pInverterId, pActive)
             return

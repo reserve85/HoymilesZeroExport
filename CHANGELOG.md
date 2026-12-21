@@ -1,5 +1,13 @@
 # Changelog
 
+## V 1.108
+### script
+* support AhoyDTU 0.9.x: its REST API was rebuilt (`/api/live` and `/api/index` were removed, `/api/inverter/id/<n>` is now grouped by channel). The script detects the Ahoy version at startup and uses the matching API, Ahoy 0.8.x (from 0.8.80) keeps working
+* Ahoy 0.9: availability is read from the inverter `PowerState`, the limit acknowledge from `/api/inverter/pwrack/<n>`, name and serial number from `/api/inverter/list`
+* Ahoy 0.9: a limit below 1 W is sent as 1 W, because Ahoy 0.9 rejects it
+### tests
+* added tests for the Ahoy 0.8 and 0.9 API answers
+
 ## V 1.107
 ### script
 * MQTT: enable / disable an inverter at runtime with `set/inverter/<n>/enabled`. A disabled inverter is switched off and removed from the regulation (https://github.com/reserve85/HoymilesZeroExport/issues/224)
