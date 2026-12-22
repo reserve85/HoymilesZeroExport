@@ -5,7 +5,7 @@ Ahoy device: reads all values the script uses and, with --write, sets a limit,
 turns the inverter off and on again and restores the previous limit.
 
     python tests/hardware/ahoy_hw_check.py 192.168.10.57
-    python tests/hardware/ahoy_hw_check.py 192.168.10.57 --password secret --write
+    python tests/hardware/ahoy_hw_check.py 192.168.10.57 --max-power 1500 --password secret --write
 
 The inverter must be producing (daylight) for the --write part.
 """
@@ -49,13 +49,23 @@ def main():
     parser.add_argument('--password', default='')
     parser.add_argument('--inverter', type=int, default=None, help='inverter id, default: all')
     parser.add_argument('--write', action='store_true', help='also set limit and power off / on')
-    parser.add_argument('--limit-percent', type=float, default=50, help='test limit in percent of max power')
+    parser.add_argument('--max-power', type=int, nargs='*', default=None,
+                        help='rated power per inverter in W (Ahoy 0.9 can report max_pwr = 0)')
+    parser.add_argument('--test-limit', type=int, default=None,
+                        help='test limit in W, default: half of the current AC power, at least 5 %% of max power')
     args = parser.parse_args()
 
     inverter_list = requests.get(f'http://{args.ip}/api/inverter/list', timeout=10).json()
     inverters = inverter_list['inverter']
     print('inverter list:', json.dumps(inverters, indent=1))
-    max_power = [int(inv.get('max_pwr') or 0) or 1000 for inv in inverters]
+    if args.max_power:
+        if len(args.max_power) != len(inverters):
+            sys.exit(f'--max-power needs {len(inverters)} values, one per inverter')
+        max_power = args.max_power
+    else:
+        max_power = [int(inv.get('max_pwr') or 0) for inv in inverters]
+        if 0 in max_power:
+            sys.exit(f'Ahoy reports max_pwr = 0 for an inverter ({max_power}), pass --max-power, e.g. --max-power 1500')
 
     hze = load_script(inverters=tuple(max_power))
     dtu = hze.AhoyDTU(len(inverters), args.ip, args.password)
@@ -88,7 +98,12 @@ def main():
             continue
 
         original_limit = dtu.GetActualLimitInW(i)
-        test_limit = int(max_power[i] * args.limit_percent / 100)
+        if args.test_limit:
+            test_limit = args.test_limit
+        else:
+            # below the current output, otherwise the limit does not limit anything
+            test_limit = max(int(max_power[i] * 0.05), int(dtu.GetACPower(i) * 0.5))
+        print(f'original limit {original_limit:.0f} W, test limit {test_limit} W')
         dtu.Token = ''  # forces the ERR_PROTECTED -> Authenticate path if a password is set
         try:
             # set limit
@@ -124,7 +139,8 @@ def main():
             check(f'#{i} write tests', False, repr(e))
         finally:
             # restore: power on and the previous limit
-            restore = int(original_limit) if original_limit >= 1 else max_power[i]
+            # a limit of 0 means Ahoy has not read it yet: restore 100 %
+            restore = int(round(original_limit)) if original_limit >= 1 else max_power[i]
             for attempt in range(3):
                 try:
                     dtu.SetPowerStatus(i, True)
