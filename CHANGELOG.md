@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## V 1.109
 ### script
 * fix MQTT: the script also starts if the MQTT broker is not reachable, for `[MQTT_CONFIG]` and for the MQTT powermeter. It connects in the background as soon as the broker is available, with at most 30 seconds between two attempts. Until then the values from the config file apply (https://github.com/reserve85/HoymilesZeroExport/issues/287)
 
