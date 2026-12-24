@@ -34,7 +34,7 @@ from packaging import version
 import argparse 
 import atexit
 import subprocess
-from config_provider import ConfigFileConfigProvider, MqttHandler, ConfigProviderChain
+from config_provider import ConfigFileConfigProvider, MqttHandler, ConfigProviderChain, connect_mqtt_in_background
 import json
 
 session = Session()
@@ -1376,8 +1376,7 @@ class MqttPowermeter(Powermeter):
         self.client.on_message = self.on_message
 
         # Connect to the broker
-        self.client.connect(self.broker, self.port)
-        self.client.loop_start()
+        connect_mqtt_in_background(self.client, self.broker, self.port)
 
     def on_connect(self, client, userdata, flags, reason_code, properties):
         logger.info(f"Connected with result code {reason_code}")
