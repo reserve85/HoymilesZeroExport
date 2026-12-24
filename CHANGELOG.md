@@ -1,5 +1,9 @@
 # Changelog
 
+## V 1.109
+### script
+* fix MQTT: the script also starts if the MQTT broker is not reachable, for `[MQTT_CONFIG]` and for the MQTT powermeter. It connects in the background as soon as the broker is available, with at most 30 seconds between two attempts. Until then the values from the config file apply (https://github.com/reserve85/HoymilesZeroExport/issues/287)
+
 ## V 1.108
 ### script
 * support AhoyDTU 0.9.x: its REST API was rebuilt (`/api/live` and `/api/index` were removed, `/api/inverter/id/<n>` is now grouped by channel). The script detects the Ahoy version at startup and uses the matching API, Ahoy 0.8.x (from 0.8.80) keeps working

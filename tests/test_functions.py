@@ -293,6 +293,7 @@ def _mqtt_handler(discovery_prefix='homeassistant', inverter_count=2):
     handler.discovery_prefix = discovery_prefix
     handler.inverter_count = inverter_count
     handler.sw_version = '1.107'
+    handler.mqtt_broker = 'broker'
     handler.mqtt_client = _FakeMqttClient()
     return handler
 

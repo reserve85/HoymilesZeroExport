@@ -5,6 +5,38 @@ from configparser import ConfigParser
 
 logger = logging.getLogger()
 
+MQTT_RECONNECT_MAX_DELAY_SECONDS = 30
+
+def connect_mqtt_in_background(client, broker, port):
+    """
+    Connect without blocking: the script must also start and regulate while the broker is not reachable. The MQTT
+    thread keeps trying to connect, also after a connection loss.
+    """
+    # checked here, because an error in the MQTT thread would only end that thread
+    if not broker:
+        raise ValueError("MQTT: no broker configured")
+    if port <= 0:
+        raise ValueError(f"MQTT: invalid port {port}")
+
+    failure_logged = False
+
+    def on_connect_fail(client, userdata):
+        # log only the first failed attempt of an outage
+        nonlocal failure_logged
+        if not failure_logged:
+            failure_logged = True
+            logger.warning(f"MQTT broker {broker}:{port} is not reachable, retrying in the background")
+
+    def on_disconnect(client, userdata, flags, reason_code, properties):
+        nonlocal failure_logged
+        failure_logged = False
+
+    client.on_connect_fail = on_connect_fail
+    client.on_disconnect = on_disconnect
+    client.reconnect_delay_set(max_delay=MQTT_RECONNECT_MAX_DELAY_SECONDS)
+    client.connect_async(broker, port)
+    client.loop_start()
+
 class ConfigProvider:
 
     def update(self):
@@ -328,8 +360,7 @@ class MqttHandler(OverridingConfigProvider):
         self.mqtt_client.on_message = self.on_message
         if self.mqtt_username is not None:
             self.mqtt_client.username_pw_set(self.mqtt_username, self.mqtt_password)
-        self.mqtt_client.connect(self.mqtt_broker, self.mqtt_port)
-        self.mqtt_client.loop_start()
+        connect_mqtt_in_background(self.mqtt_client, self.mqtt_broker, self.mqtt_port)
 
     def update(self):
         # Publish all config values to MQTT
@@ -341,7 +372,7 @@ class MqttHandler(OverridingConfigProvider):
                 self.mqtt_client.publish(f"{self.topic_prefix}/state/inverter/{inverter_idx}/{key}", payload=self.cast_value_for_publish(value), qos=1, retain=True)
 
     def on_connect(self, client, userdata, flags, reason_code, properties):
-        print("Connected with result code " + str(reason_code))
+        logger.info(f"MQTT: connected to {self.mqtt_broker} with result code {reason_code}")
         client.subscribe(f"{self.set_topic}/#")
         client.subscribe(f"{self.reset_topic}/#")
         client.publish(f"{self.topic_prefix}/status", payload="online", qos=1, retain=True)
